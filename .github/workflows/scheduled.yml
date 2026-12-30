@@ -1,0 +1,93 @@
+name: Fuzzer Jobs
+on:
+  pull_request:
+    paths:
+      - velox/**
+      - '!velox/docs/**'
+      - CMakeLists.txt
+      - CMake/**
+      - scripts/setup-ubuntu.sh
+      - scripts/setup-common.sh
+      - scripts/setup-versions.sh
+      - scripts/setup-helper-functions.sh
+      - .github/workflows/scheduled.yml
+      - pyproject.toml
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  compile:
+    name: Build
+    runs-on: ubuntu-latest
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/ccache
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get merge base with main
+        if: ${{ github.event_name != 'schedule' }}
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          INPUT_REF: ${{ inputs.ref || 'main' }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          PR_OWNER: ${{ github.event.pull_request.head.repo.owner.login }}
+        id: get-merge-base
+        run: |
+          source .github/scripts/gh-api-retry.sh
+          if [ '${{ github.event_name == 'push' }}' == "true" ]; then
+            # get the parent commit of the current one to get the relevant function signatures
+            head_main=$(gh_api -q '.parents.[0].sha' "/repos/$REPO/commits/${{ github.sha }}")
+          elif [ '${{ github.event_name == 'pull_request' }}' == "true" ]; then
+            # Get the merge base from the api
+            head_main=$(gh_api -q '.merge_base_commit.sha' \
+              /repos/$REPO/compare/$REPO_OWNER:$BASE_REF...$PR_OWNER:$HEAD_REF \
+            )
+          else
+            head_main=$INPUT_REF
+          fi
+          echo "Determined SHA: $head_main"
+          echo "head_main=$head_main" >> $GITHUB_OUTPUT
+
+  compile-baseline-local-runner:
+    name: Baseline
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get baseline commit
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          INPUT_REF: ${{ inputs.ref || 'main' }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          PR_OWNER: ${{ github.event.pull_request.head.repo.owner.login }}
+        id: get-merge-base
+        run: |
+          source .github/scripts/gh-api-retry.sh
+          if [ '${{ github.event_name == 'push' }}' == "true" ]; then
+            head_main='${{ github.sha }}'
+          elif [ '${{ github.event_name == 'pull_request' }}' == "true" ]; then
+            head_main=$(gh_api -q '.merge_base_commit.sha' \
+              /repos/$REPO/compare/$REPO_OWNER:$BASE_REF...$PR_OWNER:$HEAD_REF \
+            )
+          else
+            # Resolve to an immutable SHA; a branch name would make the cache
+            # key mutable and serve a stale baseline forever.
+            head_main=$(gh_api -q '.sha' "/repos/$REPO/commits/$INPUT_REF")
+          fi
+          echo "Determined SHA: $head_main"
+          echo "head_main=$head_main" >> $GITHUB_OUTPUT
+
+      # Exact-match key only, no restore-keys prefix fallback: restoring a
+      # binary built from a different commit would compare the contender
+      # against the wrong baseline and report phantom regressions.
+
